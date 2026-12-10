@@ -104,7 +104,23 @@ data class V6GameState(
     val prestigeSkills: Map<PrestigeSkill, Int> = PrestigeSkill.entries.associateWith { 0 },
     val totalPrestigePointsEarned: Long = 0,
 
-    val afkLastClaimed: Long = 0
+    val afkLastClaimed: Long = 0,
+
+    /** Lifetime Puppy Gacha pulls, for gacha achievement progress. */
+    val gachaPulls: Long = 0,
+    /**
+     * Lifetime completed Puppy Casino rounds, for casino achievement progress.
+     * Seeded from the completed-round ledger on first load, then incremented
+     * as each new round id is appended to that ledger.
+     */
+    val casinoRounds: Long = 0,
+    /**
+     * Ranks of the 12 skill-tree follow-on/capstone nodes by node id, read
+     * from the preserved prestige_skill_<id>_v6 save keys (written by the web
+     * app / server). This app cannot buy those nodes yet; the ranks only feed
+     * skill-tree achievement progress.
+     */
+    val skillTreeRanks: Map<String, Int> = emptyMap()
 ) {
     val level: Int
         get() = 1 + sqrt(lifetimeTreats.coerceAtLeast(0).toDouble() / 100.0).toInt()
@@ -184,6 +200,19 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
     private var suspicionHits = 0
     private var suspicionWindowStartedMs = 0L
     private var suppressPersistence = false
+
+    // Foreground care decay settles elapsed time from this anchor through
+    // PuppyCareSystem.decayForeground; the remainders carry sub-point decay
+    // fractions between ticks so foreground totals match the offline settle.
+    // Both reset whenever a puppy's care profile is (re)loaded from its own
+    // stored clock, so no span of time is ever decayed twice.
+    private var careForegroundAnchorMs: Long = System.currentTimeMillis()
+    private var careDecayRemainders = PuppyCareDecayRemainders()
+
+    private fun resetForegroundCareClock() {
+        careForegroundAnchorMs = System.currentTimeMillis()
+        careDecayRemainders = PuppyCareDecayRemainders()
+    }
 
     private val _state = MutableStateFlow(loadState())
     val state: StateFlow<V6GameState> = _state.asStateFlow()
@@ -1461,6 +1490,11 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
         )
 
     private fun loadCareForPuppy(styleId: String): PuppyCareProfile {
+        // The incoming puppy's stored clock takes over from here. The save
+        // around the switch rewrites the outgoing puppy's profile timestamp,
+        // which closes its unsettled sub-tick span without decaying it, so
+        // the foreground anchor restarts with no overlap and no double-decay.
+        resetForegroundCareClock()
         val savedBond = PuppyProgressionStore.decodeBondMap(
             prefs.getString(PuppyProgressionStore.KEY_BOND_BY_PUPPY, null)
         )[styleId] ?: 10
@@ -1577,6 +1611,11 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
             } else {
                 current.treats
             },
+            // NOTE: keep the ticketInventory/unlockedPuppies lines below
+            // byte-identical and adjacent — the Android 1.0 build patch
+            // (tools/patch_android_1_0_completion.py, "Gacha ownership XP")
+            // anchors on them.
+            gachaPulls = current.gachaPulls + 1,
             ticketInventory = nextInventory,
             unlockedPuppies = current.unlockedPuppies + selected.id
         )
@@ -2014,6 +2053,7 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
         suspicionHits = 0
         suspicionWindowStartedMs = 0L
         _state.value = loadState()
+        resetForegroundCareClock()
         val casinoInspection = PuppyCasinoPersistence.inspectActiveRound(prefs)
         _casinoRound.value = casinoInspection.round
         _casinoRecoveryIssue.value = casinoInspection.issue
@@ -2203,15 +2243,23 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private fun decayNeeds() {
-        _state.update {
-            it.copy(
-                happiness = (it.happiness - 1).coerceAtLeast(0),
-                fullness = (it.fullness - 2).coerceAtLeast(0),
-                energy = (it.energy - 1).coerceAtLeast(0),
-                cleanliness = (it.cleanliness - 1).coerceAtLeast(0)
-            )
-        }
-        // Each active puppy has an independent decay timestamp.
+        // Settle elapsed foreground time through the SAME rates as the offline
+        // settle (PuppyCareSystem.decayForeground mirrors decay: happiness
+        // 1/3 min, fullness 1/2 min, energy 1/4 min, cleanliness 1/4 min, bond
+        // never, 240-minute cap). The old fixed per-tick decrements
+        // (-1/-2/-1/-1 every 120 s) drained meters roughly twice as fast as
+        // being away; elapsed-based settling is idempotent, so repeated ticks
+        // cannot double-decay, and the per-puppy clock restarts from the
+        // profile's own stored timestamp whenever a puppy is loaded.
+        val now = System.currentTimeMillis()
+        val elapsedMinutes = (now - careForegroundAnchorMs).coerceAtLeast(0L) / 60_000.0
+        careForegroundAnchorMs = now
+        if (elapsedMinutes <= 0.0) return
+        val current = careProfile(_state.value)
+        val result = PuppyCareSystem.decayForeground(current, elapsedMinutes, careDecayRemainders)
+        careDecayRemainders = result.remainders
+        if (result.profile == current) return
+        _state.update { withCare(it, result.profile) }
         saveState()
     }
 
@@ -2258,10 +2306,22 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
             )
         }
 
+        // A round id this mutation appends to the completed ledger is a newly
+        // played round. Count it in the lifetime casino-rounds counter inside
+        // the same commit, so the counter and the ledger can never drift.
+        val committedState = if (
+            result.completedRoundIds.lastOrNull()?.let { it !in completedBefore } == true
+        ) {
+            result.state.copy(casinoRounds = result.state.casinoRounds + 1)
+        } else {
+            result.state
+        }
+
         val editor = prefs.edit()
             .putLong(KEY_TREATS, result.state.treats)
             .putLong(KEY_LIFETIME, result.state.lifetimeTreats)
             .putLong(KEY_CASINO_CHIPS, result.state.casinoChips)
+            .putLong(KEY_CASINO_ROUNDS, committedState.casinoRounds)
             .putLong(KEY_TOTAL_TICKETS_FOUND, result.state.totalTicketsFound)
             .putStringSet(KEY_UNLOCKED_PUPPIES, result.state.unlockedPuppies)
         TicketRarity.entries.forEach { rarity ->
@@ -2299,11 +2359,11 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
             result = result
         )
 
-        _state.value = result.state
+        _state.value = committedState
         _casinoRound.value = result.activeRound
         rewardLedger?.let { _casinoRewardLedger.value = it }
         puppyRewardLedger?.let { _casinoPuppyRewardLedger.value = it }
-        return result
+        return if (committedState === result.state) result else result.copy(state = committedState)
     }
 
     private fun loadState(): V6GameState {
@@ -2361,6 +2421,30 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
             legacyFallback = legacyCare,
             legacyUpdatedAtMs = lastSeen
         )
+        // Lifetime casino rounds: the stored counter is authoritative once it
+        // exists; older saves seed it from the completed-round ledger (capped
+        // at 256 ids, so this is a floor for very long histories).
+        val casinoRounds = if (prefs.contains(KEY_CASINO_ROUNDS)) {
+            prefs.getLong(KEY_CASINO_ROUNDS, 0L).coerceAtLeast(0L)
+        } else {
+            PuppyCasinoPersistence.loadCompletedRoundIds(prefs).size.toLong()
+        }
+        // Skill-tree follow-on/capstone ranks preserved in the save under the
+        // server key shape prestige_skill_<id>_v6 (either casing). The roots
+        // are already in prestigeSkills above; these keys are never written by
+        // this app, only read for achievement progress.
+        val treeRanks = buildMap {
+            prefs.all.forEach { (key, value) ->
+                if (key.startsWith("prestige_skill_") && key.endsWith("_v6") && value is Number) {
+                    val nodeId = key.removePrefix("prestige_skill_").removeSuffix("_v6").uppercase()
+                    if (nodeId in PuppySkillTreeProgress.FOLLOW_ON_IDS ||
+                        nodeId in PuppySkillTreeProgress.CAPSTONE_IDS
+                    ) {
+                        put(nodeId, value.toInt().coerceAtLeast(0))
+                    }
+                }
+            }
+        }
 
         return V6GameState(
             puppyName = activePuppyName,
@@ -2414,7 +2498,10 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
             prestigeCount = prefs.getInt(KEY_PRESTIGE_COUNT, 0).coerceAtLeast(0),
             skillPoints = prefs.getInt(KEY_SKILL_POINTS, 0).coerceAtLeast(0),
             prestigeSkills = skills,
-            totalPrestigePointsEarned = prefs.getLong(KEY_TOTAL_PRESTIGE_POINTS, 0L).coerceAtLeast(0L)
+            totalPrestigePointsEarned = prefs.getLong(KEY_TOTAL_PRESTIGE_POINTS, 0L).coerceAtLeast(0L),
+            gachaPulls = prefs.getLong(KEY_GACHA_PULLS, 0L).coerceAtLeast(0L),
+            casinoRounds = casinoRounds,
+            skillTreeRanks = treeRanks
         )
     }
 
@@ -2480,6 +2567,8 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
             putInt(KEY_SKILL_POINTS, s.skillPoints)
             putLong(KEY_TOTAL_PRESTIGE_POINTS, s.totalPrestigePointsEarned)
             PrestigeSkill.entries.forEach { skill -> putInt(skillKey(skill), s.prestigeSkills[skill] ?: 0) }
+            putLong(KEY_GACHA_PULLS, s.gachaPulls)
+            putLong(KEY_CASINO_ROUNDS, s.casinoRounds)
             putLong(KEY_LAST_SEEN, now)
         }.apply()
     }
@@ -2546,6 +2635,8 @@ class PuppyClickerV6ViewModel(application: Application) : AndroidViewModel(appli
         private const val KEY_PRESTIGE_COUNT = "prestige_count_v6"
         private const val KEY_SKILL_POINTS = "prestige_skill_points_v6"
         private const val KEY_TOTAL_PRESTIGE_POINTS = "prestige_total_points_v6"
+        private const val KEY_GACHA_PULLS = "gacha_pulls_v1"
+        private const val KEY_CASINO_ROUNDS = "casino_rounds_v1"
 
         private const val KEY_AFK_CLAIM_READY = "afk_claim_ready_v6"
 

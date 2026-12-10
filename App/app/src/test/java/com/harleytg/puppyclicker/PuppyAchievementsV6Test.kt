@@ -8,12 +8,14 @@ import org.junit.Test
 class PuppyAchievementsV6Test {
     @Test
     fun stableAchievementIdsArePreserved() {
+        // The original 9 stay first and in order; the later-game expansion is
+        // appended after them (see PuppyAchievementsExpansionTest).
         assertEquals(
             listOf(
                 "first_treat", "snack_stash", "puppy_pro", "combo_hero", "ticket_hunter",
                 "big_taps", "auto_pup", "happy_home", "level_ten"
             ),
-            PuppyAchievementsV6.definitions.map { it.id }
+            PuppyAchievementsV6.definitions.take(9).map { it.id }
         )
     }
 

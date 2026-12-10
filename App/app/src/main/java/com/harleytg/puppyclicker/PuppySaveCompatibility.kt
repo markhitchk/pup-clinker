@@ -50,7 +50,9 @@ internal object PuppySaveCompatibility {
         "legitimate_taps_v7",
         "player_xp_v1",
         "afk_pending_start_v1",
-        "afk_pending_end_v1"
+        "afk_pending_end_v1",
+        "gacha_pulls_v1",
+        "casino_rounds_v1"
     )
 
     private val booleanKeys = setOf(

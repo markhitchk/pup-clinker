@@ -156,8 +156,8 @@ android {
         applicationId = "com.harleytg.puppyclicker"
         minSdk = puppyMinSdk
         targetSdk = puppyTargetSdk
-        versionCode = 34
-        versionName = "1.7.20"
+        versionCode = 35
+        versionName = "1.7.21"
         testInstrumentationRunner = "com.harleytg.puppyclicker.PuppyTestRunner"
 
         buildConfigField("int", "MIN_ANDROID_SDK", puppyMinSdk.toString())
@@ -212,7 +212,13 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
         release {
-            isMinifyEnabled = false
+            // R8 shrinking/optimization/obfuscation is required by Google Play's
+            // Product Requirements (DEX over 10 MB needs at least 25% optimization
+            // coverage). The codebase uses no reflection, serialization frameworks
+            // or JNI, so the default optimize rules plus library consumer rules
+            // apply; proguard-rules.pro stays empty unless a build proves a need.
+            isMinifyEnabled = true
+            isShrinkResources = true
             // The rendered Lucky Pup Wheel PNGs compile normally in debug, but AAPT2's
             // release PNG cruncher can crash while recompressing them. Preserve the exact
             // repository artwork and package it without destructive re-crunching.
